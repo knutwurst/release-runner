@@ -89,6 +89,12 @@ jobs:
           REPLACE: ${{ inputs.replace }}
         run: |
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          # what the release token may do in the target repository (403 here = not approved,
+          # wrong resource owner or Contents not "read and write")
+          if ! access=$(gh api "repos/$TARGET" --jq '"pull=\(.permissions.pull) push=\(.permissions.push)"' 2>&1); then
+            echo "release token cannot read the target repository: ${access:0:120}"; exit 1
+          fi
+          echo "release token: $access"
           if state=$(gh release view "$TAG" -R "$TARGET" --json isDraft,assets \
                 --jq '"\(.isDraft) \(.assets | length)"' 2>/dev/null); then
             read -r draft count <<< "$state"
