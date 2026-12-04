@@ -23,6 +23,14 @@ on:
         description: Expected version (empty = take it from the source)
         required: false
         default: ""
+      tag:
+        description: Release tag (empty = v<version>), e.g. v1.2.3-ci for a test draft
+        required: false
+        default: ""
+      replace:
+        description: Replace the packages of a draft that already has some
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -49,6 +57,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.release.outputs.tag }}
     steps:
       - name: Check out the source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -72,16 +81,24 @@ jobs:
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
       - name: Draft release
+        id: release
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           TARGET: ${{ secrets.TARGET_REPO }}
-          TAG: v${{ steps.version.outputs.version }}
+          TAG: ${{ inputs.tag || format('v{0}', steps.version.outputs.version) }}
+          REPLACE: ${{ inputs.replace }}
         run: |
-          if draft=$(gh release view "$TAG" -R "$TARGET" --json isDraft --jq .isDraft 2>/dev/null); then
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if state=$(gh release view "$TAG" -R "$TARGET" --json isDraft,assets \
+                --jq '"\(.isDraft) \(.assets | length)"' 2>/dev/null); then
+            read -r draft count <<< "$state"
             if [ "$draft" != "true" ]; then
               echo "release $TAG is already published: nothing is uploaded"; exit 1
             fi
-            echo "draft $TAG exists, its packages get replaced"
+            if [ "$count" -gt 0 ] && [ "$REPLACE" != "true" ]; then
+              echo "draft $TAG already has $count packages: start again with replace to swap them"; exit 1
+            fi
+            echo "draft $TAG exists ($count packages), its packages get replaced"
           else
             gh release create "$TAG" -R "$TARGET" --draft --prerelease --title "$TAG" \
               --notes "Draft. The packages come from the release build; the owner publishes."
@@ -155,7 +172,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           TARGET: ${{ secrets.TARGET_REPO }}
-          TAG: v${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
           ASSET: ${{ steps.check.outputs.asset }}
         run: |
           gh release upload "$TAG" "$ASSET" -R "$TARGET" --clobber
@@ -170,7 +187,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           TARGET: ${{ secrets.TARGET_REPO }}
-          TAG: v${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           gh api "repos/$TARGET/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
           jq -r --arg t "$TAG" '.[] | select(.tag_name == $t)
