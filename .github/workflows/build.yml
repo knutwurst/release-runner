@@ -1,8 +1,9 @@
 # Release build on GitHub-hosted runners. Started only by hand (Actions > release build >
 # Run workflow). The source lives in a private repository: it is checked out with a
 # read-only token, built on throwaway runners and never stored here, in a cache or in an
-# artifact. Logs carry one-line results only. The packages go to a draft pre-release of
-# the target repository; a person publishes it.
+# artifact. Logs carry one-line results only. The packages go to a draft release of the
+# target repository, each also under its name without the version (for links to
+# releases/latest/download/...); a person publishes it.
 #
 # Secrets (repository settings):
 #   SOURCE_REPO    owner/name of the private source repository
@@ -104,9 +105,10 @@ jobs:
             if [ "$count" -gt 0 ] && [ "$REPLACE" != "true" ]; then
               echo "draft $TAG already has $count packages: start again with replace to swap them"; exit 1
             fi
+            gh release edit "$TAG" -R "$TARGET" --prerelease=false > /dev/null
             echo "draft $TAG exists ($count packages), its packages get replaced"
           else
-            gh release create "$TAG" -R "$TARGET" --draft --prerelease --title "$TAG" \
+            gh release create "$TAG" -R "$TARGET" --draft --title "$TAG" \
               --notes "Draft. The packages come from the release build; the owner publishes."
             echo "draft $TAG created"
           fi
@@ -179,10 +181,15 @@ jobs:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           TARGET: ${{ secrets.TARGET_REPO }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
           ASSET: ${{ steps.check.outputs.asset }}
+          NAME: ${{ steps.check.outputs.name }}
         run: |
-          gh release upload "$TAG" "$ASSET" -R "$TARGET" --clobber
-          echo "uploaded ${{ steps.check.outputs.name }}"
+          plain="$RUNNER_TEMP/${NAME/-$VERSION-/-}"
+          [ "$(basename "$plain")" != "$NAME" ] || { echo "no version in $NAME"; exit 1; }
+          cp "$ASSET" "$plain"
+          gh release upload "$TAG" "$ASSET" "$plain" -R "$TARGET" --clobber
+          echo "uploaded $NAME and $(basename "$plain")"
 
   finish:
     needs: [prepare, build]
@@ -194,13 +201,27 @@ jobs:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           TARGET: ${{ secrets.TARGET_REPO }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           gh api "repos/$TARGET/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
-          jq -r --arg t "$TAG" '.[] | select(.tag_name == $t)
-            | "draft=\(.draft) prerelease=\(.prerelease)",
-              (.assets[] | "\(.digest // "no digest")  \(.name)  \(.size) bytes")' "$RUNNER_TEMP/releases.json"
-          n=$(jq --arg t "$TAG" '[.[] | select(.tag_name == $t) | .assets[].name
-            | select(endswith("-macOS-arm64.dmg") or endswith("-macOS-x86_64.dmg") or endswith("-Windows-x64.zip"))]
-            | length' "$RUNNER_TEMP/releases.json")
-          echo "$n of 3 packages present"
-          [ "$n" -eq 3 ]
+          jq --arg t "$TAG" '[.[] | select(.tag_name == $t)] | first' "$RUNNER_TEMP/releases.json" > "$RUNNER_TEMP/release.json"
+          jq -r '"draft=\(.draft) prerelease=\(.prerelease)",
+            (.assets[] | "\(.digest // "no digest")  \(.name)  \(.size) bytes")' "$RUNNER_TEMP/release.json"
+          # each package twice: <name>-<version>-<platform> and the same bytes as <name>-<platform>
+          ok=0
+          for platform in macOS-arm64.dmg macOS-x86_64.dmg Windows-x64.zip; do
+            if jq -e --arg v "$VERSION" --arg p "$platform" '
+                [.assets[] | select(.name | endswith("-" + $v + "-" + $p))] as $versioned
+                | [.assets[] | select(.name == (($versioned[0].name // "") | sub("-" + $v + "-"; "-")))] as $plain
+                | ($versioned | length) == 1 and ($plain | length) == 1
+                  and $versioned[0].digest != null and $versioned[0].digest == $plain[0].digest' \
+                "$RUNNER_TEMP/release.json" > /dev/null; then
+              echo "ok: $platform, versioned and plain copy, same digest"; ok=$((ok + 1))
+            else
+              echo "MISSING or DIFFERENT: $platform"
+            fi
+          done
+          jq -e '.draft == true and .prerelease == false' "$RUNNER_TEMP/release.json" > /dev/null \
+            || { echo "the release is not a plain draft"; exit 1; }
+          echo "$ok of 3 packages present twice"
+          [ "$ok" -eq 3 ]
