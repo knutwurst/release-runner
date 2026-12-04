@@ -1,0 +1,183 @@
+# Release build on GitHub-hosted runners. Started only by hand (Actions > release build >
+# Run workflow). The source lives in a private repository: it is checked out with a
+# read-only token, built on throwaway runners and never stored here, in a cache or in an
+# artifact. Logs carry one-line results only. The packages go to a draft pre-release of
+# the target repository; a person publishes it.
+#
+# Secrets (repository settings):
+#   SOURCE_REPO    owner/name of the private source repository
+#   SOURCE_TOKEN   fine-grained token, Contents: read on SOURCE_REPO only
+#   TARGET_REPO    owner/name of the repository that gets the draft release
+#   RELEASE_TOKEN  fine-grained token, Contents: read and write on TARGET_REPO only
+
+name: release build
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Source branch, tag or commit
+        required: true
+        default: main
+      version:
+        description: Expected version (empty = take it from the source)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-build
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BUILD_SCRIPT: src/desktop/packaging/ci_build.py
+  REQUIREMENTS: src/desktop/requirements-release.txt
+  PY_MAC_URL: https://www.python.org/ftp/python/3.13.17/python-3.13.17-macos11.pkg
+  PY_MAC_SHA256: 3053592af66128269efab37fe7851a4894920b27c442aeec99ce4d34d17c07e3
+  PY_WIN_URL: https://www.python.org/ftp/python/3.13.17/python-3.13.17-amd64.exe
+  PY_WIN_SHA256: 5da012101ba2e17113a9a1cd901e9ce1441086f2b7ecb5de06ec94163899a190
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Check out the source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          ref: ${{ inputs.ref }}
+          path: src
+          persist-credentials: false
+
+      - name: Version
+        id: version
+        env:
+          WANT: ${{ inputs.version }}
+        run: |
+          v=$(python3 "$BUILD_SCRIPT" version)
+          echo "version $v"
+          if [ -n "$WANT" ] && [ "$WANT" != "$v" ]; then
+            echo "the source says $v, the input says $WANT"; exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          TARGET: ${{ secrets.TARGET_REPO }}
+          TAG: v${{ steps.version.outputs.version }}
+        run: |
+          if draft=$(gh release view "$TAG" -R "$TARGET" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [ "$draft" != "true" ]; then
+              echo "release $TAG is already published: nothing is uploaded"; exit 1
+            fi
+            echo "draft $TAG exists, its packages get replaced"
+          else
+            gh release create "$TAG" -R "$TARGET" --draft --prerelease --title "$TAG" \
+              --notes "Draft. The packages come from the release build; the owner publishes."
+            echo "draft $TAG created"
+          fi
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15          # arm64
+          - os: macos-15-intel    # x86_64
+          - os: windows-latest    # x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - name: Check out the source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          ref: ${{ inputs.ref }}
+          path: src
+          persist-credentials: false
+
+      - name: Python 3.13 (python.org, macOS)
+        if: runner.os == 'macOS'
+        run: |
+          pkg="$RUNNER_TEMP/python.pkg"
+          curl -fsSL -o "$pkg" "$PY_MAC_URL"
+          echo "$PY_MAC_SHA256  $pkg" | shasum -a 256 -c -
+          pkgutil --check-signature "$pkg" | grep -q "Python Software Foundation"
+          sudo installer -pkg "$pkg" -target / > /dev/null
+          echo "PY=/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13" >> "$GITHUB_ENV"
+          echo "VPY=$RUNNER_TEMP/venv/bin/python" >> "$GITHUB_ENV"
+
+      - name: Python 3.13 (python.org, Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP "python-installer.exe"
+          Invoke-WebRequest -Uri $env:PY_WIN_URL -OutFile $exe
+          if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $env:PY_WIN_SHA256) { throw "installer hash differs" }
+          $sig = Get-AuthenticodeSignature $exe
+          if ($sig.Status -ne "Valid" -or $sig.SignerCertificate.Subject -notmatch "Python Software Foundation") { throw "installer signature" }
+          $dir = Join-Path $env:RUNNER_TEMP "py313"
+          $p = Start-Process -Wait -PassThru $exe -ArgumentList "/quiet","InstallAllUsers=0","TargetDir=$dir","Include_launcher=0","Include_test=0","Shortcuts=0","AssociateFiles=0","PrependPath=0"
+          if ($p.ExitCode -ne 0) { throw "installer exit $($p.ExitCode)" }
+          "PY=$dir\python.exe" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "VPY=$env:RUNNER_TEMP\venv\Scripts\python.exe" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Build environment
+        run: |
+          "$PY" -m venv "$RUNNER_TEMP/venv"
+          "$VPY" -m pip install -q --disable-pip-version-check -r "$REQUIREMENTS"
+          "$VPY" -c "import platform, sys; print(sys.version.split()[0], platform.machine())"
+
+      - name: Tests
+        run: '"$VPY" "$BUILD_SCRIPT" test'
+
+      - name: Build and gates
+        run: '"$VPY" "$BUILD_SCRIPT" build'
+
+      - name: Checks and SHA-256
+        id: check
+        run: '"$VPY" "$BUILD_SCRIPT" check'
+
+      - name: Upload to the draft release
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          TARGET: ${{ secrets.TARGET_REPO }}
+          TAG: v${{ needs.prepare.outputs.version }}
+          ASSET: ${{ steps.check.outputs.asset }}
+        run: |
+          gh release upload "$TAG" "$ASSET" -R "$TARGET" --clobber
+          echo "uploaded ${{ steps.check.outputs.name }}"
+
+  finish:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Packages in the draft release
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          TARGET: ${{ secrets.TARGET_REPO }}
+          TAG: v${{ needs.prepare.outputs.version }}
+        run: |
+          gh api "repos/$TARGET/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          jq -r --arg t "$TAG" '.[] | select(.tag_name == $t)
+            | "draft=\(.draft) prerelease=\(.prerelease)",
+              (.assets[] | "\(.digest // "no digest")  \(.name)  \(.size) bytes")' "$RUNNER_TEMP/releases.json"
+          n=$(jq --arg t "$TAG" '[.[] | select(.tag_name == $t) | .assets[].name
+            | select(endswith("-macOS-arm64.dmg") or endswith("-macOS-x86_64.dmg") or endswith("-Windows-x64.zip"))]
+            | length' "$RUNNER_TEMP/releases.json")
+          echo "$n of 3 packages present"
+          [ "$n" -eq 3 ]
