@@ -185,11 +185,10 @@ jobs:
           ASSET: ${{ steps.check.outputs.asset }}
           NAME: ${{ steps.check.outputs.name }}
         run: |
-          plain="$RUNNER_TEMP/${NAME/-$VERSION-/-}"
-          [ "$(basename "$plain")" != "$NAME" ] || { echo "no version in $NAME"; exit 1; }
-          cp "$ASSET" "$plain"
-          gh release upload "$TAG" "$ASSET" "$plain" -R "$TARGET" --clobber
-          echo "uploaded $NAME and $(basename "$plain")"
+          # every package carries its version in the file name, so a download says what it is
+          case "$NAME" in *"-$VERSION-"*) ;; *) echo "no version in $NAME"; exit 1 ;; esac
+          gh release upload "$TAG" "$ASSET" -R "$TARGET" --clobber
+          echo "uploaded $NAME"
 
   finish:
     needs: [prepare, build]
@@ -207,21 +206,21 @@ jobs:
           jq --arg t "$TAG" '[.[] | select(.tag_name == $t)] | first' "$RUNNER_TEMP/releases.json" > "$RUNNER_TEMP/release.json"
           jq -r '"draft=\(.draft) prerelease=\(.prerelease)",
             (.assets[] | "\(.digest // "no digest")  \(.name)  \(.size) bytes")' "$RUNNER_TEMP/release.json"
-          # each package twice: <name>-<version>-<platform> and the same bytes as <name>-<platform>
+          # each package once, as <name>-<version>-<platform>, and nothing without a version
           ok=0
           for platform in macOS-arm64.dmg macOS-x86_64.dmg Windows-x64.zip; do
             if jq -e --arg v "$VERSION" --arg p "$platform" '
                 [.assets[] | select(.name | endswith("-" + $v + "-" + $p))] as $versioned
-                | [.assets[] | select(.name == (($versioned[0].name // "") | sub("-" + $v + "-"; "-")))] as $plain
-                | ($versioned | length) == 1 and ($plain | length) == 1
-                  and $versioned[0].digest != null and $versioned[0].digest == $plain[0].digest' \
+                | ($versioned | length) == 1 and $versioned[0].digest != null' \
                 "$RUNNER_TEMP/release.json" > /dev/null; then
-              echo "ok: $platform, versioned and plain copy, same digest"; ok=$((ok + 1))
+              echo "ok: $platform"; ok=$((ok + 1))
             else
-              echo "MISSING or DIFFERENT: $platform"
+              echo "MISSING: $platform"
             fi
           done
+          stray=$(jq -r --arg v "$VERSION" '.assets[] | select(.name | contains("-" + $v + "-") | not) | .name' "$RUNNER_TEMP/release.json")
+          [ -z "$stray" ] || { echo "assets without the version in the name: $stray"; exit 1; }
           jq -e '.draft == true and .prerelease == false' "$RUNNER_TEMP/release.json" > /dev/null \
             || { echo "the release is not a plain draft"; exit 1; }
-          echo "$ok of 3 packages present twice"
+          echo "$ok of 3 packages present"
           [ "$ok" -eq 3 ]
